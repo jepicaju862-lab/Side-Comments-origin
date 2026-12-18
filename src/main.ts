@@ -5,6 +5,7 @@ import { exportNoteToDocx } from "./wordExporter";
 import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, hoverTooltip } from "@codemirror/view";
 import { RangeSetBuilder, SelectionRange, StateEffect } from "@codemirror/state";
 import { generateBinaryHash, generateHash } from "./hash";
+import { CommentFileStore } from "./commentStore";
 
 // --- Helper Functions ---
 
@@ -1284,6 +1285,18 @@ export default class SideNote extends Plugin {
     private orphanNoticeTimer: number | null = null;
     private pendingOrphans: Comment[] = [];
     private isSaving: boolean = false;
+    // Sync-safe access to the per-note comment files (see commentStore.ts).
+    private commentStore: CommentFileStore = new CommentFileStore({
+        exists: (path) => this.app.vault.adapter.exists(path),
+        read: (path) => this.app.vault.adapter.read(path),
+        write: (path, data) => this.app.vault.adapter.write(path, data),
+        remove: (path) => this.app.vault.adapter.remove(path),
+    });
+    // Notes whose comment file is written a few seconds after the note changed,
+    // so a comment file that a sync tool brings in right after the note is read
+    // first instead of being overwritten.
+    private noteSaveTimers: Map<string, number> = new Map();
+    private static readonly NOTE_SAVE_DELAY_MS = 5000;
     private editorViews: Set<EditorView> = new Set();
     private renderedTableHighlightTimers: number[] = [];
     private selectionToolbarObserver: MutationObserver | null = null;
@@ -2500,61 +2513,132 @@ export default class SideNote extends Plugin {
     }
 
     async loadAllCommentsFromFiles(): Promise<Comment[]> {
-        const folder = this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder;
-        const normalized = normalizePath(folder);
-        const allComments: Comment[] = [];
-        if (await this.app.vault.adapter.exists(normalized)) {
-            const listing = await this.app.vault.adapter.list(normalized);
-            for (const filePath of listing.files) {
-                if (filePath.endsWith('.json')) {
-                    try {
-                        const content = await this.app.vault.adapter.read(filePath);
-                        const comments = JSON.parse(content) as Comment[];
-                        allComments.push(...comments);
-                    } catch (e) {
-                        console.error(`Error loading comments from ${filePath}:`, e);
+        return this.commentStore.run(async () => {
+            const normalized = this.getCommentsDataFolder();
+            const allComments: Comment[] = [];
+            this.commentStore.reset();
+            if (await this.app.vault.adapter.exists(normalized)) {
+                const listing = await this.app.vault.adapter.list(normalized);
+                for (const filePath of listing.files) {
+                    if (filePath.endsWith('.json')) {
+                        try {
+                            const content = await this.app.vault.adapter.read(filePath);
+                            const comments = JSON.parse(content) as Comment[];
+                            allComments.push(...comments);
+                            this.commentStore.recordLoaded(filePath, comments);
+                        } catch (e) {
+                            console.error(`Error loading comments from ${filePath}:`, e);
+                        }
                     }
                 }
             }
+            return allComments;
+        });
+    }
+
+    private getCommentsDataFolder(): string {
+        return normalizePath(this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder);
+    }
+
+    private isCommentDataFile(path: string): boolean {
+        return path.startsWith(this.getCommentsDataFolder() + '/') && path.endsWith('.json');
+    }
+
+    /** In-memory comments that belong in the comment file at jsonPath. */
+    private getCommentsOwnedBy(jsonPath: string): Comment[] {
+        return this.comments.filter(c => this.getCommentsJsonPath(c.filePath) === jsonPath);
+    }
+
+    /**
+     * Puts the merged content of one comment file into memory, in place, so that
+     * CommentManager and open views keep the same array and comment objects.
+     */
+    private applyMergedComments(jsonPath: string, merged: Comment[]): void {
+        const mergedByTimestamp = new Map<number, Comment>(merged.map(c => [c.timestamp, c] as [number, Comment]));
+        for (let i = this.comments.length - 1; i >= 0; i--) {
+            const c = this.comments[i];
+            if (this.getCommentsJsonPath(c.filePath) === jsonPath && !mergedByTimestamp.has(c.timestamp)) {
+                this.comments.splice(i, 1);
+            }
         }
-        return allComments;
+        for (const m of merged) {
+            const existing = this.comments.find(c => c.timestamp === m.timestamp);
+            if (existing) {
+                const record = existing as unknown as Record<string, unknown>;
+                for (const key of Object.keys(record)) {
+                    if (!(key in m)) delete record[key];
+                }
+                Object.assign(existing, m);
+            } else {
+                this.comments.push(m);
+            }
+        }
+    }
+
+    private syncCommentFile(jsonPath: string) {
+        return this.commentStore.sync(
+            jsonPath,
+            () => this.getCommentsOwnedBy(jsonPath),
+            (merged) => this.applyMergedComments(jsonPath, merged)
+        );
     }
 
     async saveAllCommentFiles(): Promise<void> {
-        const normalized = await this.ensureCommentsDataFolder();
-        const grouped: Record<string, Comment[]> = {};
-        for (const comment of this.comments) {
-            if (!grouped[comment.filePath]) grouped[comment.filePath] = [];
-            grouped[comment.filePath].push(comment);
-        }
-        const writtenPaths = new Set<string>();
-        for (const [filePath, comments] of Object.entries(grouped)) {
-            const jsonPath = this.getCommentsJsonPath(filePath);
-            await this.app.vault.adapter.write(jsonPath, JSON.stringify(comments, null, 2));
-            writtenPaths.add(jsonPath);
-        }
-        try {
-            const listing = await this.app.vault.adapter.list(normalized);
-            for (const existing of listing.files) {
-                if (existing.endsWith('.json') && !writtenPaths.has(existing)) {
-                    await this.app.vault.adapter.remove(existing);
+        await this.commentStore.run(async () => {
+            const normalized = await this.ensureCommentsDataFolder();
+            const paths = new Set<string>();
+            for (const comment of this.comments) paths.add(this.getCommentsJsonPath(comment.filePath));
+            // Files this device has read or written before; a file it has never seen is
+            // left alone, never deleted.
+            for (const known of this.commentStore.knownPaths()) {
+                if (known.startsWith(normalized + '/')) paths.add(known);
+            }
+            for (const jsonPath of paths) {
+                try {
+                    await this.syncCommentFile(jsonPath);
+                } catch (e) {
+                    console.error(`Error saving comment file ${jsonPath}:`, e);
                 }
             }
-        } catch (e) {
-            console.error("Error cleaning up comment files:", e);
-        }
+        });
     }
 
     async saveCommentsForSingleFile(filePath: string): Promise<void> {
-        await this.ensureCommentsDataFolder();
-        const commentsForFile = this.comments.filter(c => c.filePath === filePath);
-        const jsonPath = this.getCommentsJsonPath(filePath);
-        if (commentsForFile.length === 0) {
-            if (await this.app.vault.adapter.exists(jsonPath)) {
-                await this.app.vault.adapter.remove(jsonPath);
+        this.cancelScheduledNoteSave(filePath);
+        await this.commentStore.run(async () => {
+            await this.ensureCommentsDataFolder();
+            await this.syncCommentFile(this.getCommentsJsonPath(filePath));
+        });
+    }
+
+    private scheduleNoteSave(filePath: string): void {
+        this.cancelScheduledNoteSave(filePath);
+        const timer = window.setTimeout(() => {
+            this.noteSaveTimers.delete(filePath);
+            this.saveCommentsForSingleFile(filePath).catch(e => console.error("Error saving comments:", e));
+        }, SideNote.NOTE_SAVE_DELAY_MS);
+        this.noteSaveTimers.set(filePath, timer);
+    }
+
+    private cancelScheduledNoteSave(filePath: string): void {
+        const timer = this.noteSaveTimers.get(filePath);
+        if (timer !== undefined) {
+            window.clearTimeout(timer);
+            this.noteSaveTimers.delete(filePath);
+        }
+    }
+
+    /** A comment file was created, changed, deleted or renamed by something else. */
+    private async onCommentDataFileChanged(jsonPath: string): Promise<void> {
+        try {
+            const result = await this.commentStore.run(() => this.syncCommentFile(jsonPath));
+            if (result !== "skipped") {
+                this.refreshViews();
+                this.refreshEditorDecorations();
+                this.scheduleRenderedTableHighlights();
             }
-        } else {
-            await this.app.vault.adapter.write(jsonPath, JSON.stringify(commentsForFile, null, 2));
+        } catch (e) {
+            console.error(`Error reloading comment file ${jsonPath}:`, e);
         }
     }
 
@@ -2698,7 +2782,21 @@ export default class SideNote extends Plugin {
         this.registerEditorExtension([this.createSelectionToolbarPlugin(), ...this.createHighlightPlugin()]);
         this.registerMarkdownPostProcessor((el, ctx) => this.registerReadingViewSection(el, ctx), 100);
         this.registerReadingViewInteractions();
-        this.app.workspace.onLayoutReady(() => this.rerenderReadingViews());
+        this.app.workspace.onLayoutReady(() => {
+            this.rerenderReadingViews();
+            // Registered after startup so the initial vault index does not fire it
+            // for every existing file.
+            this.registerEvent(this.app.vault.on('create', async (file) => {
+                if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                    await this.onCommentDataFileChanged(file.path);
+                }
+            }));
+            this.registerEvent(this.app.vault.on('delete', async (file) => {
+                if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                    await this.onCommentDataFileChanged(file.path);
+                }
+            }));
+        });
         this.registerSelectionToolbarDismissal();
         this.scheduleRenderedTableHighlights();
         
@@ -2797,6 +2895,11 @@ export default class SideNote extends Plugin {
             }
         }));
         this.registerEvent(this.app.vault.on('rename', async (file, oldPath) => {
+            if (file instanceof TFile && (this.isCommentDataFile(file.path) || this.isCommentDataFile(oldPath))) {
+                if (this.isCommentDataFile(oldPath)) await this.onCommentDataFileChanged(oldPath);
+                if (this.isCommentDataFile(file.path)) await this.onCommentDataFileChanged(file.path);
+                return;
+            }
             if (file instanceof TFile && file.extension === 'md') {
                 this.commentManager.renameFile(oldPath, file.path);
                 await this.saveData();
@@ -2805,8 +2908,13 @@ export default class SideNote extends Plugin {
         }));
         this.registerEvent(this.app.vault.on('modify', async (file) => {
             if (this.isSaving) return;
-            // Ignore our own comment data files
-            const dataFolder = normalizePath(this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder);
+            // Comment files changed by a sync tool are merged into memory; our own
+            // writes match what the store last wrote and change nothing.
+            if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                await this.onCommentDataFileChanged(file.path);
+                return;
+            }
+            const dataFolder = this.getCommentsDataFolder();
             if (file.path.startsWith(dataFolder + '/')) return;
 
             const pluginDataPath = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}/data.json`);
@@ -2829,7 +2937,7 @@ export default class SideNote extends Plugin {
 
                     const fileContent = await this.app.vault.read(file);
                     await this.commentManager.updateCommentCoordinatesForFile(fileContent, file.path);
-                    await this.saveCommentsForSingleFile(file.path);
+                    this.scheduleNoteSave(file.path);
                     this.refreshViews();
                     this.refreshEditorDecorations();
                     this.scheduleRenderedTableHighlights();
@@ -2852,6 +2960,9 @@ export default class SideNote extends Plugin {
     }
 
     onunload() {
+        for (const filePath of [...this.noteSaveTimers.keys()]) {
+            this.saveCommentsForSingleFile(filePath).catch(e => console.error("Error saving comments:", e));
+        }
         CommentModal.closeActive();
         this.hideSelectionToolbars();
         this.hideReadingTooltip();

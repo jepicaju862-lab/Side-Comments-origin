@@ -1,0 +1,60 @@
+import type { Comment } from "./commentManager";
+
+/**
+ * A key for one comment object while the plugin runs. It is never saved.
+ *
+ * Comments are named by their timestamp in many places, but comments imported
+ * from elsewhere (for example from Word, whose comment times go to the minute or
+ * the day) can share one timestamp, also across notes. Naming them by timestamp
+ * would edit, delete or show the wrong one, so the views mark each comment with
+ * this key and look the comment up by it.
+ */
+const refs = new WeakMap<object, string>();
+let nextRef = 0;
+
+export function commentRef(comment: Comment): string {
+    let ref = refs.get(comment);
+    if (ref === undefined) {
+        nextRef += 1;
+        ref = "c" + nextRef.toString(36);
+        refs.set(comment, ref);
+    }
+    return ref;
+}
+
+/**
+ * Finds the comment that target names: the same object when it is in the list,
+ * else the comment with the same ref, else one with the same timestamp, the one
+ * in preferredFile first.
+ */
+export function findComment(
+    comments: Comment[],
+    target: Comment | number | string | null | undefined,
+    preferredFile?: string | null
+): Comment | undefined {
+    if (target === null || target === undefined) return undefined;
+    if (typeof target === "object") {
+        if (comments.includes(target)) return target;
+        const ref = refs.get(target);
+        if (ref !== undefined) {
+            const same = comments.find(c => refs.get(c) === ref);
+            if (same) return same;
+        }
+        return findByTimestamp(comments, target.timestamp, target.filePath);
+    }
+    if (typeof target === "string") {
+        const byRef = comments.find(c => refs.get(c) === target);
+        if (byRef) return byRef;
+        const ts = Number(target);
+        return Number.isFinite(ts) ? findByTimestamp(comments, ts, preferredFile) : undefined;
+    }
+    return findByTimestamp(comments, target, preferredFile);
+}
+
+function findByTimestamp(comments: Comment[], timestamp: number, preferredFile?: string | null): Comment | undefined {
+    if (preferredFile) {
+        const inFile = comments.find(c => c.timestamp === timestamp && c.filePath === preferredFile);
+        if (inFile) return inFile;
+    }
+    return comments.find(c => c.timestamp === timestamp);
+}

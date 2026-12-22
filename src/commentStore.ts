@@ -7,7 +7,7 @@ import type { Comment } from "./commentManager";
  * can create, change or delete these files at any time, also while the plugin is
  * running. The store keeps, for every file, the content it last read from or wrote
  * to disk ("base"). Before it writes or removes a file it reads the file again and
- * merges three versions per comment (keyed by timestamp):
+ * merges three versions per comment (matched by commentKeys, see below):
  *
  *   base   = what this device last saw on disk
  *   local  = what is in memory now
@@ -77,13 +77,49 @@ export function contentDiffers(a: Comment, b: Comment): boolean {
     return false;
 }
 
-function keyOf(comment: Comment): string {
-    return String(comment.timestamp);
+/**
+ * Gives every comment in each list a key, so that the same comment gets the same
+ * key in every list.
+ *
+ * Most comments have a timestamp of their own (Date.now() when they were made),
+ * and the timestamp alone is the key. Comments imported from elsewhere, such as
+ * Word comments, can share one timestamp (Word stores comment times to the minute
+ * or the day). A timestamp that more than one comment carries in any of the lists
+ * is not used alone: for it the key also holds the Word comment id, or else the
+ * selected text, and a running number for comments that are still alike.
+ */
+export function commentKeys(lists: Comment[][]): string[][] {
+    const shared = new Set<string>();
+    for (const list of lists) {
+        const seen = new Set<string>();
+        for (const c of list) {
+            const ts = String(c.timestamp);
+            if (seen.has(ts)) shared.add(ts);
+            seen.add(ts);
+        }
+    }
+    return lists.map((list) => {
+        const counts = new Map<string, number>();
+        return list.map((c) => {
+            const ts = String(c.timestamp);
+            if (!shared.has(ts)) return ts;
+            const record = c as unknown as AnyRecord;
+            const wordId = record["_wordCommentId"];
+            const hasWordId = (typeof wordId === "string" && wordId !== "") || typeof wordId === "number";
+            const detail = hasWordId
+                ? "word:" + String(wordId)
+                : "text:" + (typeof c.selectedText === "string" ? c.selectedText : "");
+            const base = ts + "|" + detail;
+            const n = counts.get(base) ?? 0;
+            counts.set(base, n + 1);
+            return base + "#" + n;
+        });
+    });
 }
 
-function toMap(comments: Comment[]): Map<string, Comment> {
+function toMap(comments: Comment[], keys: string[]): Map<string, Comment> {
     const map = new Map<string, Comment>();
-    for (const c of comments) map.set(keyOf(c), c);
+    comments.forEach((c, i) => map.set(keys[i], c));
     return map;
 }
 
@@ -111,17 +147,13 @@ function mergeFields(base: Comment | undefined, local: Comment, remote: Comment)
  * that exist only on this device, in their local order.
  */
 export function mergeComments(base: Comment[], local: Comment[], remote: Comment[]): Comment[] {
-    const b = toMap(base);
-    const l = toMap(local);
-    const r = toMap(remote);
+    const [bk, lk, rk] = commentKeys([base, local, remote]);
+    const b = toMap(base, bk);
+    const l = toMap(local, lk);
+    const r = toMap(remote, rk);
     const order: string[] = [];
     const seen = new Set<string>();
-    for (const c of remote) {
-        const k = keyOf(c);
-        if (!seen.has(k)) { seen.add(k); order.push(k); }
-    }
-    for (const c of local) {
-        const k = keyOf(c);
+    for (const k of [...rk, ...lk]) {
         if (!seen.has(k)) { seen.add(k); order.push(k); }
     }
 

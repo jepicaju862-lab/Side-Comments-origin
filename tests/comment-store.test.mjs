@@ -158,3 +158,61 @@ test("mergeComments: plain three-way cases", () => {
     // deleted here, edited elsewhere -> edit wins
     assert.equal(mergeComments([c(1)], [], [c(1, { comment: "x" })])[0].comment, "x");
 });
+
+// Incident 2026-12-19/20 on MSI: Word comments imported with the same minute as
+// timestamp were merged into one card, and the others were lost.
+const w = (ts, id, text, extra = {}) => c(ts, { _wordCommentId: id, selectedText: text, comment: "word " + id, ...extra });
+
+test("comments that share a timestamp are all kept when nothing changed", async () => {
+    const list = [w(1000, "3", "a"), w(1000, "5", "b"), w(1000, "6", "c"), c(2000)];
+    const ad = fakeAdapter({ [P]: serializeComments(list) });
+    const store = new CommentFileStore(ad);
+    store.recordLoaded(P, list);
+    const mem = memory(list);
+    const r = await store.run(() => store.sync(P, mem.get, mem.set));
+    assert.equal(r, "unchanged");
+    assert.deepEqual(ad.log, []);
+    assert.equal(mem.comments.length, 4);
+});
+
+test("file synced in with same-timestamp comments is read in whole", async () => {
+    const list = [w(1000, "3", "a"), w(1000, "5", "b")];
+    const ad = fakeAdapter({ [P]: serializeComments(list) });
+    const store = new CommentFileStore(ad);
+    const mem = memory([]);
+    await store.run(() => store.sync(P, mem.get, mem.set));
+    assert.deepEqual(mem.comments.map(x => x._wordCommentId), ["3", "5"]);
+    assert.deepEqual(ad.log, []);
+});
+
+test("edit to one of several same-timestamp comments touches only that one", () => {
+    const base = [w(1000, "3", "a"), w(1000, "5", "b")];
+    const local = [w(1000, "3", "a", { comment: "edited here" }), w(1000, "5", "b")];
+    const remote = [w(1000, "3", "a"), w(1000, "5", "b", { comment: "edited there" })];
+    const m = mergeComments(base, local, remote);
+    assert.equal(m.length, 2);
+    assert.equal(m.find(x => x._wordCommentId === "3").comment, "edited here");
+    assert.equal(m.find(x => x._wordCommentId === "5").comment, "edited there");
+});
+
+test("deleting one of several same-timestamp comments deletes only that one", () => {
+    const base = [w(1000, "3", "a"), w(1000, "5", "b"), w(1000, "6", "c")];
+    const local = [w(1000, "3", "a"), w(1000, "6", "c")];
+    const m = mergeComments(base, local, base);
+    assert.deepEqual(m.map(x => x._wordCommentId), ["3", "6"]);
+});
+
+test("same-timestamp comments without Word id are told apart by selected text and order", () => {
+    const list = [c(1000, { selectedText: "x" }), c(1000, { selectedText: "y" }), c(1000, { selectedText: "x", comment: "second x" })];
+    const m = mergeComments(list, list, list);
+    assert.equal(m.length, 3);
+    const added = [...list, c(1000, { selectedText: "z" })];
+    assert.equal(mergeComments(list, list, added).length, 4);
+});
+
+test("a new comment with an existing timestamp from another device is added, not merged", () => {
+    const base = [w(1000, "3", "a")];
+    const remote = [w(1000, "3", "a"), w(1000, "5", "b")];
+    const m = mergeComments(base, base, remote);
+    assert.deepEqual(m.map(x => x._wordCommentId), ["3", "5"]);
+});

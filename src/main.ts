@@ -5,7 +5,7 @@ import { exportNoteToDocx } from "./wordExporter";
 import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, hoverTooltip } from "@codemirror/view";
 import { RangeSetBuilder, SelectionRange, StateEffect } from "@codemirror/state";
 import { generateBinaryHash, generateHash } from "./hash";
-import { CommentFileStore } from "./commentStore";
+import { CommentFileStore, commentKeys } from "./commentStore";
 
 // --- Helper Functions ---
 
@@ -2554,15 +2554,25 @@ export default class SideNote extends Plugin {
      * CommentManager and open views keep the same array and comment objects.
      */
     private applyMergedComments(jsonPath: string, merged: Comment[]): void {
-        const mergedByTimestamp = new Map<number, Comment>(merged.map(c => [c.timestamp, c] as [number, Comment]));
+        const owned = this.getCommentsOwnedBy(jsonPath);
+        // Same keys as the merge, so comments that share a timestamp stay apart.
+        const [ownedKeys, mergedKeys] = commentKeys([owned, merged]);
+        const ownedByKey = new Map<string, Comment>();
+        owned.forEach((c, i) => ownedByKey.set(ownedKeys[i], c));
+        const keep = new Set<Comment>();
+        for (const key of mergedKeys) {
+            const existing = ownedByKey.get(key);
+            if (existing) keep.add(existing);
+        }
         for (let i = this.comments.length - 1; i >= 0; i--) {
             const c = this.comments[i];
-            if (this.getCommentsJsonPath(c.filePath) === jsonPath && !mergedByTimestamp.has(c.timestamp)) {
+            if (this.getCommentsJsonPath(c.filePath) === jsonPath && !keep.has(c)) {
                 this.comments.splice(i, 1);
             }
         }
-        for (const m of merged) {
-            const existing = this.comments.find(c => c.timestamp === m.timestamp);
+        for (let i = 0; i < merged.length; i++) {
+            const m = merged[i];
+            const existing = ownedByKey.get(mergedKeys[i]);
             if (existing) {
                 const record = existing as unknown as Record<string, unknown>;
                 for (const key of Object.keys(record)) {

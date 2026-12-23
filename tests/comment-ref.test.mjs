@@ -40,10 +40,10 @@ test("a bare timestamp prefers the given note", () => {
     assert.equal(findComment(list, String(T), "notes/b.md"), list[2]);
 });
 
-test("a copy of a comment falls back to timestamp and note", () => {
+test("a copy of a comment falls back to timestamp, note and text", () => {
     const list = sample();
-    const copy = { ...list[2] };
-    assert.equal(findComment(list, copy), list[2]);
+    assert.equal(findComment(list, { ...list[2] }), list[2]);
+    assert.equal(findComment(list, { ...list[1] }), list[1]);
 });
 
 test("editing one of several same-timestamp comments edits only that one", () => {
@@ -60,4 +60,31 @@ test("deleting one of several same-timestamp comments deletes only that one", ()
     manager.deleteComment(list[2]);
     assert.equal(list.length, 2);
     assert.deepEqual(list, keep);
+});
+
+import { stillOrphaned } from "../src/commentRef.ts";
+
+test("orphan notice deletes only cards that are still orphaned", () => {
+    const list = sample();
+    list.forEach(c => { c.isOrphaned = true; });
+    const listed = [...list];
+    list[1].isOrphaned = false; // repaired or found its text again meanwhile
+    assert.deepEqual(stillOrphaned(list, listed), [list[0], list[2]]);
+});
+
+test("orphan notice skips cards already gone and counts each card once", () => {
+    const list = sample();
+    list.forEach(c => { c.isOrphaned = true; });
+    const listed = [list[0], list[0], list[2]];
+    list.splice(2, 1); // deleted elsewhere meanwhile
+    assert.deepEqual(stillOrphaned(list, listed), [list[0]]);
+});
+
+test("orphan notice follows a card replaced by a copy from disk", () => {
+    const list = sample();
+    list.forEach(c => { c.isOrphaned = true; });
+    const listed = [list[1]];
+    const fromDisk = { ...list[1], isOrphaned: false };
+    list[1] = fromDisk;
+    assert.deepEqual(stillOrphaned(list, listed), []);
 });

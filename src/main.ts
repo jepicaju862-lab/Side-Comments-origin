@@ -6,7 +6,7 @@ import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, hoverToo
 import { RangeSetBuilder, SelectionRange, StateEffect } from "@codemirror/state";
 import { generateBinaryHash, generateHash } from "./hash";
 import { CommentFileStore, commentKeys } from "./commentStore";
-import { commentRef, findComment } from "./commentRef";
+import { commentRef, findComment, stillOrphaned } from "./commentRef";
 
 // --- Helper Functions ---
 
@@ -2686,13 +2686,32 @@ export default class SideNote extends Plugin {
         fragment.appendChild(btnContainer);
         const notice = new Notice(fragment, 0);
         deleteBtn.onclick = async () => {
-            for (const oc of orphans) {
+            notice.hide();
+            // The notice can stay open a long time. Place the cards again against the
+            // notes as they are now, and delete only those that are still orphaned.
+            const paths = [...new Set(orphans.map(oc => oc.filePath))];
+            for (const path of paths) {
+                const file = this.app.vault.getAbstractFileByPath(path);
+                if (file instanceof TFile) {
+                    try {
+                        const content = await this.app.vault.read(file);
+                        await this.commentManager.updateCommentCoordinatesForFile(content, path);
+                    } catch (e) {
+                        console.error(`Error re-checking comments for ${path}:`, e);
+                    }
+                }
+            }
+            const toDelete = stillOrphaned(this.comments, orphans);
+            for (const oc of toDelete) {
                 this.commentManager.deleteComment(oc);
             }
             await this.saveData();
             this.refreshViews();
-            notice.hide();
-            new Notice(`已删除 ${orphans.length} 条孤立批注。`);
+            this.refreshEditorDecorations();
+            const kept = orphans.length - toDelete.length;
+            new Notice(kept > 0
+                ? `已删除 ${toDelete.length} 条孤立批注；${kept} 条已找回原文，未删除。`
+                : `已删除 ${toDelete.length} 条孤立批注。`);
         };
         keepBtn.onclick = () => {
             notice.hide();

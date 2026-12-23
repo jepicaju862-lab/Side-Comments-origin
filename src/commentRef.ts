@@ -24,7 +24,8 @@ export function commentRef(comment: Comment): string {
 
 /**
  * Finds the comment that target names: the same object when it is in the list,
- * else the comment with the same ref, else one with the same timestamp, the one
+ * else the comment with the same ref, else (for a copy) the one with the same
+ * timestamp, note and selected text, else one with the same timestamp, the one
  * in preferredFile first.
  */
 export function findComment(
@@ -40,7 +41,10 @@ export function findComment(
             const same = comments.find(c => refs.get(c) === ref);
             if (same) return same;
         }
-        return findByTimestamp(comments, target.timestamp, target.filePath);
+        return comments.find(c => c.timestamp === target.timestamp
+                && c.filePath === target.filePath
+                && c.selectedText === target.selectedText)
+            ?? findByTimestamp(comments, target.timestamp, target.filePath);
     }
     if (typeof target === "string") {
         const byRef = comments.find(c => refs.get(c) === target);
@@ -57,4 +61,18 @@ function findByTimestamp(comments: Comment[], timestamp: number, preferredFile?:
         if (inFile) return inFile;
     }
     return comments.find(c => c.timestamp === timestamp);
+}
+
+/**
+ * The comments from an orphan notice that are still orphaned now. Between the
+ * notice and the click, the note may have been edited back or the comment file
+ * repaired or synced in; such comments found their text again and must stay.
+ */
+export function stillOrphaned(comments: Comment[], listed: Comment[]): Comment[] {
+    const out: Comment[] = [];
+    for (const item of listed) {
+        const current = findComment(comments, item);
+        if (current && current.isOrphaned && !out.includes(current)) out.push(current);
+    }
+    return out;
 }

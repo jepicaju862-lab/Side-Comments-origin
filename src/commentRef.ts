@@ -76,3 +76,34 @@ export function stillOrphaned(comments: Comment[], listed: Comment[]): Comment[]
     }
     return out;
 }
+
+export interface OrphanRecheckResult {
+    deleted: number;
+    kept: number;
+}
+
+/**
+ * Re-checks the notes that hold the listed comments, then deletes only those
+ * comments that are still orphaned afterwards. Used by both the orphan toast
+ * notice and the settings tab button.
+ */
+export async function recheckAndDeleteOrphans(
+    comments: Comment[],
+    listed: Comment[],
+    recheckFile: (filePath: string) => Promise<void>,
+    deleteOne: (comment: Comment) => void
+): Promise<OrphanRecheckResult> {
+    if (listed.length === 0) return { deleted: 0, kept: 0 };
+    const paths = [...new Set(listed.map(c => c.filePath))];
+    for (const path of paths) {
+        await recheckFile(path);
+    }
+    const toDelete = stillOrphaned(comments, listed);
+    for (const oc of toDelete) {
+        deleteOne(oc);
+    }
+    return {
+        deleted: toDelete.length,
+        kept: listed.length - toDelete.length,
+    };
+}

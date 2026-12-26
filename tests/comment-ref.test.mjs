@@ -62,7 +62,7 @@ test("deleting one of several same-timestamp comments deletes only that one", ()
     assert.deepEqual(list, keep);
 });
 
-import { stillOrphaned } from "../src/commentRef.ts";
+import { recheckAndDeleteOrphans, stillOrphaned } from "../src/commentRef.ts";
 
 test("orphan notice deletes only cards that are still orphaned", () => {
     const list = sample();
@@ -87,4 +87,32 @@ test("orphan notice follows a card replaced by a copy from disk", () => {
     const fromDisk = { ...list[1], isOrphaned: false };
     list[1] = fromDisk;
     assert.deepEqual(stillOrphaned(list, listed), []);
+});
+
+test("recheckAndDeleteOrphans spares stale-orphaned cards whose text exists in the note", async () => {
+    const list = [
+        { ...card("notes/a.md", "甲乙丙", "a1"), isOrphaned: true },
+        { ...card("notes/a.md", "已删原文", "a2"), isOrphaned: true },
+        { ...card("notes/missing.md", "不存在笔记", "m1"), isOrphaned: true },
+    ];
+    const manager = new CommentManager(list);
+    const notesOnDisk = new Map([
+        ["notes/a.md", "前文\n甲乙丙\n后文"],
+    ]);
+
+    const result = await recheckAndDeleteOrphans(
+        list,
+        manager.getOrphanedComments(),
+        async (path) => {
+            if (notesOnDisk.has(path)) {
+                await manager.updateCommentCoordinatesForFile(notesOnDisk.get(path), path);
+            }
+        },
+        (oc) => manager.deleteComment(oc)
+    );
+
+    assert.deepEqual(result, { deleted: 2, kept: 1 });
+    assert.equal(list.length, 1);
+    assert.equal(list[0].comment, "a1");
+    assert.equal(list[0].isOrphaned, false);
 });

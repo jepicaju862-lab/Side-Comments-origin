@@ -61,6 +61,11 @@ function sameValue(a: unknown, b: unknown): boolean {
     return stableStringify(a) === stableStringify(b);
 }
 
+/** True when two comment lists have identical serialized content and order. */
+export function sameComments(a: Comment[], b: Comment[]): boolean {
+    return sameValue(a, b);
+}
+
 function clone<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
 }

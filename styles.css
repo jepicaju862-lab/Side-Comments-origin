@@ -631,6 +631,7 @@ button.sidenote-menu-button {
     pointer-events: auto;
     max-height: min(320px, calc(100vh - 16px));
     overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .theme-dark .sidenote-tooltip {

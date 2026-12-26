@@ -1,7 +1,7 @@
 // Run: node --test tests/   (Node >= 22.18, which strips TypeScript types)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CommentFileStore, mergeComments, serializeComments } from "../src/commentStore.ts";
+import { CommentFileStore, mergeComments, sameComments, serializeComments } from "../src/commentStore.ts";
 
 function fakeAdapter(initial = {}) {
     const files = new Map(Object.entries(initial));
@@ -215,4 +215,29 @@ test("a new comment with an existing timestamp from another device is added, not
     const remote = [w(1000, "3", "a"), w(1000, "5", "b")];
     const m = mergeComments(base, base, remote);
     assert.deepEqual(m.map(x => x._wordCommentId), ["3", "5"]);
+});
+
+test("sameComments distinguishes self-write echo from external sync change during saveData", async () => {
+    const initial = [c(1)];
+    const ad = fakeAdapter({ [P]: serializeComments(initial) });
+    const store = new CommentFileStore(ad);
+    store.recordLoaded(P, initial);
+    const mem = memory(initial);
+
+    // Self-write echo: disk matches what store already knows and memory holds.
+    let changed = false;
+    await store.run(() => store.sync(P, mem.get, (merged) => {
+        changed = !sameComments(mem.get(), merged);
+        if (changed) mem.set(merged);
+    }));
+    assert.equal(changed, false);
+
+    // External sync writes a new comment while plugin is running (e.g. during saveData).
+    ad.files.set(P, serializeComments([c(1), c(2, { comment: "from iPad" })]));
+    await store.run(() => store.sync(P, mem.get, (merged) => {
+        changed = !sameComments(mem.get(), merged);
+        if (changed) mem.set(merged);
+    }));
+    assert.equal(changed, true);
+    assert.deepEqual(mem.comments.map(x => x.timestamp), [1, 2]);
 });

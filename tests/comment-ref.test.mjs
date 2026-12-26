@@ -62,7 +62,7 @@ test("deleting one of several same-timestamp comments deletes only that one", ()
     assert.deepEqual(list, keep);
 });
 
-import { recheckAndDeleteOrphans, stillOrphaned } from "../src/commentRef.ts";
+import { describeOrphanDeletion, recheckAndDeleteOrphans, stillOrphaned } from "../src/commentRef.ts";
 
 test("orphan notice deletes only cards that are still orphaned", () => {
     const list = sample();
@@ -89,7 +89,7 @@ test("orphan notice follows a card replaced by a copy from disk", () => {
     assert.deepEqual(stillOrphaned(list, listed), []);
 });
 
-test("recheckAndDeleteOrphans spares stale-orphaned cards whose text exists in the note", async () => {
+test("recheckAndDeleteOrphans spares cards whose text is back or whose note cannot be read", async () => {
     const list = [
         { ...card("notes/a.md", "甲乙丙", "a1"), isOrphaned: true },
         { ...card("notes/a.md", "已删原文", "a2"), isOrphaned: true },
@@ -101,18 +101,43 @@ test("recheckAndDeleteOrphans spares stale-orphaned cards whose text exists in t
     ]);
 
     const result = await recheckAndDeleteOrphans(
-        list,
+        () => list,
         manager.getOrphanedComments(),
         async (path) => {
-            if (notesOnDisk.has(path)) {
-                await manager.updateCommentCoordinatesForFile(notesOnDisk.get(path), path);
-            }
+            if (!notesOnDisk.has(path)) return false;
+            await manager.updateCommentCoordinatesForFile(notesOnDisk.get(path), path);
+            return true;
         },
         (oc) => manager.deleteComment(oc)
     );
 
-    assert.deepEqual(result, { deleted: 2, kept: 1 });
-    assert.equal(list.length, 1);
+    assert.deepEqual(result, { deleted: 1, kept: 1, unchecked: 1 });
+    assert.deepEqual(list.map(c => c.comment), ["a1", "m1"]);
     assert.equal(list[0].comment, "a1");
     assert.equal(list[0].isOrphaned, false);
+});
+
+test("recheckAndDeleteOrphans uses the list as it is after the re-check", async () => {
+    const stale = { ...card("notes/a.md", "甲乙丙", "a1"), isOrphaned: true };
+    let list = [stale];
+    const deleted = [];
+    const result = await recheckAndDeleteOrphans(
+        () => list,
+        [stale],
+        async () => {
+            list = [{ ...stale, isOrphaned: false }];
+            return true;
+        },
+        (oc) => deleted.push(oc)
+    );
+    assert.deepEqual(result, { deleted: 0, kept: 1, unchecked: 0 });
+    assert.deepEqual(deleted, []);
+});
+
+test("describeOrphanDeletion names what was kept and why", () => {
+    assert.equal(describeOrphanDeletion({ deleted: 2, kept: 0, unchecked: 0 }), "已删除 2 条孤立批注。");
+    assert.equal(
+        describeOrphanDeletion({ deleted: 0, kept: 1, unchecked: 3 }),
+        "已删除 0 条孤立批注；1 条已找回原文，未删除；3 条所在笔记不存在或读取失败，未删除。"
+    );
 });

@@ -6,7 +6,7 @@ import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, hoverToo
 import { RangeSetBuilder, SelectionRange, StateEffect } from "@codemirror/state";
 import { generateBinaryHash, generateHash } from "./hash";
 import { CommentFileStore, commentKeys, sameComments } from "./commentStore";
-import { commentRef, findComment, recheckAndDeleteOrphans } from "./commentRef";
+import { commentRef, describeOrphanDeletion, findComment, recheckAndDeleteOrphans, type OrphanRecheckResult } from "./commentRef";
 
 // --- Helper Functions ---
 
@@ -1210,10 +1210,8 @@ class SideNoteSettingTab extends PluginSettingTab {
                     .setWarning()
                     .setDisabled(orphanedCount === 0)
                     .onClick(async () => {
-                        const { deleted, kept } = await this.plugin.deleteOrphanedCommentsWithRecheck();
-                        new Notice(kept > 0
-                            ? `已删除 ${deleted} 条孤立批注；${kept} 条已找回原文，未删除`
-                            : `已删除 ${deleted} 条孤立批注`);
+                        const result = await this.plugin.deleteOrphanedCommentsWithRecheck();
+                        new Notice(describeOrphanDeletion(result));
                         (this as unknown as PluginSettingTab & { update(): void }).update();
                     }))
             }
@@ -1289,10 +1287,8 @@ class SideNoteSettingTab extends PluginSettingTab {
         new Setting(containerEl).setName("孤立批注").setDesc(`当前有 ${orphanedCount} 条孤立批注。`);
         new Setting(containerEl).addButton((button) =>
                 button.setButtonText(`删除 ${orphanedCount} 条孤立批注`).setWarning().onClick(async () => {
-                    const { deleted, kept } = await this.plugin.deleteOrphanedCommentsWithRecheck();
-                    new Notice(kept > 0
-                        ? `已删除 ${deleted} 条孤立批注；${kept} 条已找回原文，未删除`
-                        : `已删除 ${deleted} 条孤立批注`);
+                    const result = await this.plugin.deleteOrphanedCommentsWithRecheck();
+                    new Notice(describeOrphanDeletion(result));
                     this.display();
                 }).setDisabled(orphanedCount === 0));
     }
@@ -2722,21 +2718,22 @@ export default class SideNote extends Plugin {
         }
     }
 
-    public async deleteOrphanedCommentsWithRecheck(candidates?: Comment[]): Promise<{ deleted: number; kept: number }> {
+    public async deleteOrphanedCommentsWithRecheck(candidates?: Comment[]): Promise<OrphanRecheckResult> {
         const listed = candidates ? [...candidates] : this.commentManager.getOrphanedComments();
-        if (listed.length === 0) return { deleted: 0, kept: 0 };
+        if (listed.length === 0) return { deleted: 0, kept: 0, unchecked: 0 };
         const result = await recheckAndDeleteOrphans(
-            this.comments,
+            () => this.comments,
             listed,
             async (path) => {
                 const file = this.app.vault.getAbstractFileByPath(path);
-                if (file instanceof TFile) {
-                    try {
-                        const content = await this.app.vault.read(file);
-                        await this.commentManager.updateCommentCoordinatesForFile(content, path);
-                    } catch (e) {
-                        console.error(`Error re-checking comments for ${path}:`, e);
-                    }
+                if (!(file instanceof TFile)) return false;
+                try {
+                    const content = await this.app.vault.read(file);
+                    await this.commentManager.updateCommentCoordinatesForFile(content, path);
+                    return true;
+                } catch (e) {
+                    console.error(`Error re-checking comments for ${path}:`, e);
+                    return false;
                 }
             },
             (oc) => this.commentManager.deleteComment(oc)
@@ -2767,10 +2764,8 @@ export default class SideNote extends Plugin {
         const notice = new Notice(fragment, 0);
         deleteBtn.onclick = async () => {
             notice.hide();
-            const { deleted, kept } = await this.deleteOrphanedCommentsWithRecheck(orphans);
-            new Notice(kept > 0
-                ? `已删除 ${deleted} 条孤立批注；${kept} 条已找回原文，未删除。`
-                : `已删除 ${deleted} 条孤立批注。`);
+            const result = await this.deleteOrphanedCommentsWithRecheck(orphans);
+            new Notice(describeOrphanDeletion(result));
         };
         keepBtn.onclick = () => {
             notice.hide();
@@ -3005,9 +3000,11 @@ export default class SideNote extends Plugin {
                 return;
             }
             if (file instanceof TFile && file.extension === 'md') {
-                this.cancelScheduledNoteCoordinateUpdate(oldPath);
+                const updatePending = this.cancelScheduledNoteCoordinateUpdate(oldPath);
                 this.cancelScheduledNoteSave(oldPath);
                 this.commentManager.renameFile(oldPath, file.path);
+                // An edit just before the rename still has to move the highlights.
+                if (updatePending) this.scheduleNoteCoordinateUpdate(file.path);
                 await this.saveData();
                 this.refreshViews();
             }
@@ -3047,12 +3044,13 @@ export default class SideNote extends Plugin {
         this.noteModifyTimers.set(filePath, timer);
     }
 
-    private cancelScheduledNoteCoordinateUpdate(filePath: string): void {
+    /** Returns whether an update was waiting. */
+    private cancelScheduledNoteCoordinateUpdate(filePath: string): boolean {
         const timer = this.noteModifyTimers.get(filePath);
-        if (timer !== undefined) {
-            window.clearTimeout(timer);
-            this.noteModifyTimers.delete(filePath);
-        }
+        if (timer === undefined) return false;
+        window.clearTimeout(timer);
+        this.noteModifyTimers.delete(filePath);
+        return true;
     }
 
     private async runNoteCoordinateUpdate(filePath: string): Promise<void> {

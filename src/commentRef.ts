@@ -79,31 +79,50 @@ export function stillOrphaned(comments: Comment[], listed: Comment[]): Comment[]
 
 export interface OrphanRecheckResult {
     deleted: number;
+    /** Not deleted: the text was found again, or the comment is already gone. */
     kept: number;
+    /** Not deleted: the note could not be read, so nothing is known about the text. */
+    unchecked: number;
 }
 
 /**
  * Re-checks the notes that hold the listed comments, then deletes only those
  * comments that are still orphaned afterwards. Used by both the orphan toast
  * notice and the settings tab button.
+ *
+ * recheckFile returns false when the note is missing or cannot be read, for
+ * example because sync has not brought it in yet. Its comments are kept: an old
+ * orphan mark alone is no proof that the text is gone.
+ *
+ * getComments is called after the re-check, since the list can be replaced
+ * while the notes are being read.
  */
 export async function recheckAndDeleteOrphans(
-    comments: Comment[],
+    getComments: () => Comment[],
     listed: Comment[],
-    recheckFile: (filePath: string) => Promise<void>,
+    recheckFile: (filePath: string) => Promise<boolean>,
     deleteOne: (comment: Comment) => void
 ): Promise<OrphanRecheckResult> {
-    if (listed.length === 0) return { deleted: 0, kept: 0 };
-    const paths = [...new Set(listed.map(c => c.filePath))];
-    for (const path of paths) {
-        await recheckFile(path);
+    if (listed.length === 0) return { deleted: 0, kept: 0, unchecked: 0 };
+    const checked = new Set<string>();
+    for (const path of new Set(listed.map(c => c.filePath))) {
+        if (await recheckFile(path)) checked.add(path);
     }
-    const toDelete = stillOrphaned(comments, listed);
+    const orphaned = stillOrphaned(getComments(), listed);
+    const toDelete = orphaned.filter(c => checked.has(c.filePath));
     for (const oc of toDelete) {
         deleteOne(oc);
     }
     return {
         deleted: toDelete.length,
-        kept: listed.length - toDelete.length,
+        kept: listed.length - orphaned.length,
+        unchecked: orphaned.length - toDelete.length,
     };
+}
+
+export function describeOrphanDeletion({ deleted, kept, unchecked }: OrphanRecheckResult): string {
+    const parts = [`已删除 ${deleted} 条孤立批注`];
+    if (kept > 0) parts.push(`${kept} 条已找回原文，未删除`);
+    if (unchecked > 0) parts.push(`${unchecked} 条所在笔记不存在或读取失败，未删除`);
+    return parts.join("；") + "。";
 }

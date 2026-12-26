@@ -1,4 +1,5 @@
 import { generateHash } from "./hash";
+import { findComment } from "./commentRef";
 
 export interface Comment {
     filePath: string;
@@ -57,8 +58,8 @@ export class CommentManager {
         this.comments.push(newComment);
     }
 
-    editComment(timestamp: number, newCommentText: string, newColor?: string, newMarkType?: Comment['markType']): void {
-        const commentToEdit = this.comments.find(comment => comment.timestamp === timestamp);
+    editComment(target: Comment | number, newCommentText: string, newColor?: string, newMarkType?: Comment['markType']): void {
+        const commentToEdit = findComment(this.comments, target);
         if (commentToEdit) {
             commentToEdit.comment = newCommentText;
             if (newColor) commentToEdit.color = newColor;
@@ -66,8 +67,9 @@ export class CommentManager {
         }
     }
 
-    deleteComment(timestamp: number): void {
-        const indexToDelete = this.comments.findIndex(comment => comment.timestamp === timestamp);
+    deleteComment(target: Comment | number): void {
+        const found = findComment(this.comments, target);
+        const indexToDelete = found ? this.comments.indexOf(found) : -1;
         if (indexToDelete > -1) {
             this.comments.splice(indexToDelete, 1);
         }

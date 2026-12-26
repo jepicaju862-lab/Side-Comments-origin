@@ -5,6 +5,8 @@ import { exportNoteToDocx } from "./wordExporter";
 import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, hoverTooltip } from "@codemirror/view";
 import { RangeSetBuilder, SelectionRange, StateEffect } from "@codemirror/state";
 import { generateBinaryHash, generateHash } from "./hash";
+import { CommentFileStore, commentKeys, sameComments } from "./commentStore";
+import { commentRef, describeOrphanDeletion, findComment, recheckAndDeleteOrphans, type OrphanRecheckResult } from "./commentRef";
 
 // --- Helper Functions ---
 
@@ -149,13 +151,14 @@ function getMarkTypeOption(markType?: Comment['markType']) {
 class SideNoteView extends ItemView {
     private file: TFile | null = null;
     private plugin: SideNote;
-    private activeCommentTimestamp: number | null = null;
+    private activeComment: Comment | null = null;
     private searchQuery: string = "";
     private allCollapsed: boolean = false;
     // 新增：用于记录重绘前的滚动位置
     private lastScrollTop: number = 0;
     private activeActionMenu: HTMLElement | null = null;
     private activeActionMenuButton: HTMLElement | null = null;
+    private renderSeq: number = 0;
 
     constructor(leaf: WorkspaceLeaf, plugin: SideNote, file: TFile | null = null) {
         super(leaf);
@@ -264,12 +267,12 @@ class SideNoteView extends ItemView {
         this.renderView();
     }
 
-    public highlightComment(timestamp: number) {
-        this.activeCommentTimestamp = timestamp;
+    public highlightComment(comment: Comment) {
+        this.activeComment = comment;
         this.renderView();
         
         window.setTimeout(() => {
-            const commentEl = this.containerEl.querySelector(`[data-comment-timestamp="${timestamp}"]`);
+            const commentEl = this.containerEl.querySelector(`[data-comment-ref="${commentRef(comment)}"]`);
             if (commentEl) {
                 // 修改点 1：改为 'nearest'，避免强制跳到中间
                 commentEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -285,6 +288,7 @@ class SideNoteView extends ItemView {
             this.lastScrollTop = currentContainer.scrollTop;
         }
 
+        this.plugin.unloadMarkdownRenderComponentsUnder(this.containerEl);
         this.containerEl.empty();
         this.containerEl.addClass("sidenote-view-container");
 
@@ -375,7 +379,9 @@ class SideNoteView extends ItemView {
     }
 
     public async renderCommentsList(container: HTMLElement) {
+        const seq = ++this.renderSeq;
         this.closeActionMenu();
+        this.plugin.unloadMarkdownRenderComponentsUnder(container);
         container.empty();
         
         if (!this.file) {
@@ -407,12 +413,13 @@ class SideNoteView extends ItemView {
             for (const comment of commentsForFile) {
                 const commentEl = listEl.createDiv("sidenote-comment-item");
                 commentEl.setAttribute("data-comment-timestamp", comment.timestamp.toString());
+                commentEl.setAttribute("data-comment-ref", commentRef(comment));
                 commentEl.tabIndex = 0;
                 commentEl.setAttribute('role', 'button');
                 const accessibleQuote = (comment.selectedText || '无引用文本').replace(/\s+/g, ' ').trim();
                 commentEl.setAttribute('aria-label', `批注：${accessibleQuote}。回车定位，F2 编辑`);
                 
-                if (this.activeCommentTimestamp === comment.timestamp) {
+                if (this.activeComment === comment) {
                     commentEl.addClass("active");
                 }
 
@@ -428,6 +435,11 @@ class SideNoteView extends ItemView {
                 const textInfoEl = headerEl.createDiv("sidenote-comment-text-info");
                 const selectedTextEl = textInfoEl.createDiv({ cls: "sidenote-selected-text markdown-rendered" });
                 await this.plugin.renderCommentContent(comment.selectedText || "", selectedTextEl, comment.filePath);
+                if (seq !== this.renderSeq) {
+                    this.plugin.unloadMarkdownRenderComponentsUnder(listEl);
+                    listEl.remove();
+                    return;
+                }
                 this.setupExpandableText(selectedTextEl);
                 textInfoEl.createEl("small", { text: new Date(comment.timestamp).toLocaleString(), cls: "sidenote-timestamp" });
 
@@ -439,7 +451,7 @@ class SideNoteView extends ItemView {
                 setIcon(markBadge, markOption.icon);
                 
                 const jumpToComment = async () => {
-                    this.activeCommentTimestamp = comment.timestamp;
+                    this.activeComment = comment;
                     const container = this.containerEl.querySelector('.sidenote-comments-list-wrapper');
                     if (!container) return;
                     // 保存当前的滚动位置（防止点击导致的重绘让列表跳动）
@@ -470,6 +482,11 @@ class SideNoteView extends ItemView {
 
                 const contentWrapper = commentEl.createDiv({ cls: `sidenote-comment-content markdown-rendered${this.allCollapsed ? ' collapsed' : ''}` });
                 await this.plugin.renderCommentContent(comment.comment || "", contentWrapper, comment.filePath);
+                if (seq !== this.renderSeq) {
+                    this.plugin.unloadMarkdownRenderComponentsUnder(listEl);
+                    listEl.remove();
+                    return;
+                }
                 this.setupExpandableText(contentWrapper);
 
                 const menuButton = actionsEl.createEl("button", { cls: "sidenote-menu-button clickable-icon" });
@@ -508,7 +525,7 @@ class SideNoteView extends ItemView {
                 deleteOption.onclick = async (e) => {
                     e.stopPropagation();
                     this.closeActionMenu();
-                    await this.plugin.deleteComment(comment.timestamp);
+                    await this.plugin.deleteComment(comment);
                 };
 
                 menuButton.onclick = (e) => {
@@ -576,7 +593,7 @@ class SideNoteView extends ItemView {
             await this.plugin.commentManager.updateCommentCoordinatesForFile(fileContent, comment.filePath);
             await this.plugin.saveCommentsForSingleFile(comment.filePath);
 
-            const updatedComment = this.plugin.comments.find(c => c.timestamp === comment.timestamp);
+            const updatedComment = findComment(this.plugin.comments, comment);
             if (!updatedComment || updatedComment.isOrphaned) {
                 new Notice("在正文中找不到这条批注的原文。");
                 return;
@@ -586,7 +603,7 @@ class SideNoteView extends ItemView {
                 this.plugin.refreshReadingViewHighlights();
                 await new Promise(resolve => window.requestAnimationFrame(resolve));
                 const readingHighlight = targetLeaf.view.containerEl.querySelector(
-                    `.sidenote-reading-highlight[data-comment-timestamp="${updatedComment.timestamp}"]`
+                    `.sidenote-reading-highlight[data-comment-ref="${commentRef(updatedComment)}"]`
                 );
                 if (readingHighlight) {
                     readingHighlight.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -606,7 +623,11 @@ class SideNoteView extends ItemView {
     }
 
     getState(): CustomViewState { return { filePath: this.file ? this.file.path : null }; }
-    onunload() {}
+    onunload() {
+        this.renderSeq += 1;
+        this.closeActionMenu();
+        this.plugin.unloadMarkdownRenderComponentsUnder(this.containerEl);
+    }
 }
 
 async function switchToSideNoteView(app: App) {
@@ -704,7 +725,10 @@ class CommentModal {
         this.floatingEl = floating;
         floating.setAttribute('role', 'dialog');
         floating.setAttribute('aria-label', this.mode === 'edit' ? '编辑批注' : '添加批注');
-        if (this.comment) floating.dataset.commentTimestamp = this.comment.timestamp.toString();
+        if (this.comment) {
+            floating.dataset.commentTimestamp = this.comment.timestamp.toString();
+            floating.dataset.commentRef = commentRef(this.comment);
+        }
 
         // ── 顶部栏：引用 chip + 关闭按钮 ──────────────────────────────
         const topBar = floating.createDiv('sidenote-modal-topbar');
@@ -868,7 +892,7 @@ class CommentModal {
             setIcon(deleteBtn, 'trash-2');
             deleteBtn.onclick = async () => {
                 if (this.comment) {
-                    await this.plugin.deleteComment(this.comment.timestamp);
+                    await this.plugin.deleteComment(this.comment);
                     this.close();
                 }
             };
@@ -963,7 +987,7 @@ class CommentModal {
         if (submitButton) submitButton.disabled = true;
         try {
             if (this.mode === 'edit' && this.comment) {
-                await this.plugin.editComment(this.comment.timestamp, this.commentText, this.colorInput, this.markType);
+                await this.plugin.editComment(this.comment, this.commentText, this.colorInput, this.markType);
             } else if (this.mode === 'add' && this.onSubmitAdd) {
                 await this.onSubmitAdd(this.commentText, this.colorInput, this.markType);
             }
@@ -1186,10 +1210,8 @@ class SideNoteSettingTab extends PluginSettingTab {
                     .setWarning()
                     .setDisabled(orphanedCount === 0)
                     .onClick(async () => {
-                        const deleted = this.plugin.commentManager.deleteOrphanedComments();
-                        await this.plugin.saveData();
-                        this.plugin.refreshViews();
-                        new Notice(`已删除 ${deleted} 条孤立批注`);
+                        const result = await this.plugin.deleteOrphanedCommentsWithRecheck();
+                        new Notice(describeOrphanDeletion(result));
                         (this as unknown as PluginSettingTab & { update(): void }).update();
                     }))
             }
@@ -1265,10 +1287,8 @@ class SideNoteSettingTab extends PluginSettingTab {
         new Setting(containerEl).setName("孤立批注").setDesc(`当前有 ${orphanedCount} 条孤立批注。`);
         new Setting(containerEl).addButton((button) =>
                 button.setButtonText(`删除 ${orphanedCount} 条孤立批注`).setWarning().onClick(async () => {
-                    const deleted = this.plugin.commentManager.deleteOrphanedComments();
-                    await this.plugin.saveData();
-                    this.plugin.refreshViews();
-                    new Notice(`已删除 ${deleted} 条孤立批注`);
+                    const result = await this.plugin.deleteOrphanedCommentsWithRecheck();
+                    new Notice(describeOrphanDeletion(result));
                     this.display();
                 }).setDisabled(orphanedCount === 0));
     }
@@ -1284,8 +1304,24 @@ export default class SideNote extends Plugin {
     private orphanNoticeTimer: number | null = null;
     private pendingOrphans: Comment[] = [];
     private isSaving: boolean = false;
+    // Sync-safe access to the per-note comment files (see commentStore.ts).
+    private commentStore: CommentFileStore = new CommentFileStore({
+        exists: (path) => this.app.vault.adapter.exists(path),
+        read: (path) => this.app.vault.adapter.read(path),
+        write: (path, data) => this.app.vault.adapter.write(path, data),
+        remove: (path) => this.app.vault.adapter.remove(path),
+    });
+    // Notes whose comment file is written a few seconds after the note changed,
+    // so a comment file that a sync tool brings in right after the note is read
+    // first instead of being overwritten.
+    private noteSaveTimers: Map<string, number> = new Map();
+    private noteModifyTimers: Map<string, number> = new Map();
+    private static readonly NOTE_SAVE_DELAY_MS = 5000;
+    private static readonly NOTE_MODIFY_DEBOUNCE_MS = 800;
+    private static readonly NOTE_MODIFY_RETRY_MS = 250;
     private editorViews: Set<EditorView> = new Set();
     private renderedTableHighlightTimers: number[] = [];
+    private markdownRenderComponents: Map<HTMLElement, Component> = new Map();
     private selectionToolbarObserver: MutationObserver | null = null;
     private readingViewSections: Map<HTMLElement, ReadingViewSectionState> = new Map();
     private readingTooltipEl: HTMLElement | null = null;
@@ -1336,9 +1372,25 @@ export default class SideNote extends Plugin {
         });
     }
 
+    public unloadMarkdownRenderComponentsUnder(root: HTMLElement): void {
+        this.markdownRenderComponents.forEach((component, container) => {
+            if (container === root || root.contains(container)) {
+                component.unload();
+                this.markdownRenderComponents.delete(container);
+            }
+        });
+    }
+
+    private unloadAllMarkdownRenderComponents(): void {
+        this.markdownRenderComponents.forEach((component) => component.unload());
+        this.markdownRenderComponents.clear();
+    }
+
     public async renderCommentContent(markdown: string, container: HTMLElement, sourcePath: string) {
+        this.unloadMarkdownRenderComponentsUnder(container);
         const component = new Component();
         component.load();
+        this.markdownRenderComponents.set(container, component);
         await MarkdownRenderer.render(this.app, markdown, container, sourcePath, component);
         container.addEventListener("click", (e) => {
             const target = e.target as HTMLElement;
@@ -1645,6 +1697,7 @@ export default class SideNote extends Plugin {
             const span = createSpan();
             span.className = className;
             span.setAttribute("data-comment-timestamp", comment.timestamp.toString());
+            span.setAttribute("data-comment-ref", commentRef(comment));
             span.setAttribute("aria-label", comment.comment ? `批注：${comment.comment}` : "批注标记");
             span.setAttribute("role", "button");
             if (presentation.style) span.setAttribute("style", presentation.style);
@@ -1731,9 +1784,17 @@ export default class SideNote extends Plugin {
     }
 
     private getCommentForReadingHighlight(highlight: HTMLElement): Comment | null {
-        const timestamp = Number(highlight.getAttribute("data-comment-timestamp"));
-        if (!Number.isFinite(timestamp)) return null;
-        return this.comments.find(comment => comment.timestamp === timestamp) || null;
+        return this.getCommentForElement(highlight);
+    }
+
+    /** The comment that a highlight or list element was drawn for. */
+    getCommentForElement(el: Element): Comment | null {
+        const ref = el.getAttribute("data-comment-ref");
+        const timestamp = el.getAttribute("data-comment-timestamp");
+        const activeFile = this.app.workspace.getActiveFile()?.path ?? null;
+        return (ref ? findComment(this.comments, ref) : undefined)
+            ?? (timestamp ? findComment(this.comments, timestamp, activeFile) : undefined)
+            ?? null;
     }
 
     private hideReadingTooltip() {
@@ -1791,7 +1852,7 @@ export default class SideNote extends Plugin {
             event.preventDefault();
             event.stopPropagation();
             this.hideReadingTooltip();
-            void this.activateViewAndHighlightComment(comment.timestamp);
+            void this.activateViewAndHighlightComment(comment);
         };
         const editButton = tooltipActions.createEl('button', { title: '编辑批注' });
         editButton.type = 'button';
@@ -1839,7 +1900,7 @@ export default class SideNote extends Plugin {
             event.preventDefault();
             event.stopPropagation();
             this.hideReadingTooltip();
-            void this.activateViewAndHighlightComment(comment.timestamp);
+            void this.activateViewAndHighlightComment(comment);
         }, { capture: true });
 
         this.registerDomEvent(document, "dblclick", (event) => {
@@ -1879,7 +1940,11 @@ export default class SideNote extends Plugin {
             this.scheduleReadingTooltipHide();
         });
 
-        this.registerDomEvent(document, "scroll", () => this.hideReadingTooltip(), { capture: true });
+        this.registerDomEvent(document, "scroll", (event) => {
+            const tooltip = this.readingTooltipEl;
+            if (tooltip && event.target instanceof Node && tooltip.contains(event.target)) return;
+            this.hideReadingTooltip();
+        }, { capture: true });
         this.registerDomEvent(window, "resize", () => this.hideReadingTooltip());
         this.register(() => {
             this.hideReadingTooltip();
@@ -2098,7 +2163,7 @@ export default class SideNote extends Plugin {
         if (existingComment) {
             this.hideSelectionToolbars();
             if (skipModal) {
-                await this.editComment(existingComment.timestamp, existingComment.comment, resolvedColor, markType, '批注样式已更新');
+                await this.editComment(existingComment, existingComment.comment, resolvedColor, markType, '批注样式已更新');
             } else {
                 new CommentModal(this.app, this, { mode: 'edit', comment: existingComment }).open();
             }
@@ -2334,6 +2399,7 @@ export default class SideNote extends Plugin {
             const span = createSpan();
             span.className = presentation.className;
             span.setAttribute("data-comment-timestamp", comment.timestamp.toString());
+            span.setAttribute("data-comment-ref", commentRef(comment));
             if (presentation.style) span.setAttribute("style", presentation.style);
             span.textContent = middle;
 
@@ -2500,62 +2566,182 @@ export default class SideNote extends Plugin {
     }
 
     async loadAllCommentsFromFiles(): Promise<Comment[]> {
-        const folder = this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder;
-        const normalized = normalizePath(folder);
-        const allComments: Comment[] = [];
-        if (await this.app.vault.adapter.exists(normalized)) {
-            const listing = await this.app.vault.adapter.list(normalized);
-            for (const filePath of listing.files) {
-                if (filePath.endsWith('.json')) {
-                    try {
-                        const content = await this.app.vault.adapter.read(filePath);
-                        const comments = JSON.parse(content) as Comment[];
-                        allComments.push(...comments);
-                    } catch (e) {
-                        console.error(`Error loading comments from ${filePath}:`, e);
+        return this.commentStore.run(async () => {
+            const normalized = this.getCommentsDataFolder();
+            const allComments: Comment[] = [];
+            this.commentStore.reset();
+            if (await this.app.vault.adapter.exists(normalized)) {
+                const listing = await this.app.vault.adapter.list(normalized);
+                for (const filePath of listing.files) {
+                    if (filePath.endsWith('.json')) {
+                        try {
+                            const content = await this.app.vault.adapter.read(filePath);
+                            const comments = JSON.parse(content) as Comment[];
+                            allComments.push(...comments);
+                            this.commentStore.recordLoaded(filePath, comments);
+                        } catch (e) {
+                            console.error(`Error loading comments from ${filePath}:`, e);
+                        }
                     }
                 }
             }
+            return allComments;
+        });
+    }
+
+    private getCommentsDataFolder(): string {
+        return normalizePath(this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder);
+    }
+
+    private isCommentDataFile(path: string): boolean {
+        return path.startsWith(this.getCommentsDataFolder() + '/') && path.endsWith('.json');
+    }
+
+    /** In-memory comments that belong in the comment file at jsonPath. */
+    private getCommentsOwnedBy(jsonPath: string): Comment[] {
+        return this.comments.filter(c => this.getCommentsJsonPath(c.filePath) === jsonPath);
+    }
+
+    /**
+     * Puts the merged content of one comment file into memory, in place, so that
+     * CommentManager and open views keep the same array and comment objects.
+     */
+    private applyMergedComments(jsonPath: string, merged: Comment[]): void {
+        const owned = this.getCommentsOwnedBy(jsonPath);
+        // Same keys as the merge, so comments that share a timestamp stay apart.
+        const [ownedKeys, mergedKeys] = commentKeys([owned, merged]);
+        const ownedByKey = new Map<string, Comment>();
+        owned.forEach((c, i) => ownedByKey.set(ownedKeys[i], c));
+        const keep = new Set<Comment>();
+        for (const key of mergedKeys) {
+            const existing = ownedByKey.get(key);
+            if (existing) keep.add(existing);
         }
-        return allComments;
+        for (let i = this.comments.length - 1; i >= 0; i--) {
+            const c = this.comments[i];
+            if (this.getCommentsJsonPath(c.filePath) === jsonPath && !keep.has(c)) {
+                this.comments.splice(i, 1);
+            }
+        }
+        for (let i = 0; i < merged.length; i++) {
+            const m = merged[i];
+            const existing = ownedByKey.get(mergedKeys[i]);
+            if (existing) {
+                const record = existing as unknown as Record<string, unknown>;
+                for (const key of Object.keys(record)) {
+                    if (!(key in m)) delete record[key];
+                }
+                Object.assign(existing, m);
+            } else {
+                this.comments.push(m);
+            }
+        }
+    }
+
+    private syncCommentFile(jsonPath: string) {
+        return this.commentStore.sync(
+            jsonPath,
+            () => this.getCommentsOwnedBy(jsonPath),
+            (merged) => this.applyMergedComments(jsonPath, merged)
+        );
     }
 
     async saveAllCommentFiles(): Promise<void> {
-        const normalized = await this.ensureCommentsDataFolder();
-        const grouped: Record<string, Comment[]> = {};
-        for (const comment of this.comments) {
-            if (!grouped[comment.filePath]) grouped[comment.filePath] = [];
-            grouped[comment.filePath].push(comment);
-        }
-        const writtenPaths = new Set<string>();
-        for (const [filePath, comments] of Object.entries(grouped)) {
-            const jsonPath = this.getCommentsJsonPath(filePath);
-            await this.app.vault.adapter.write(jsonPath, JSON.stringify(comments, null, 2));
-            writtenPaths.add(jsonPath);
-        }
-        try {
-            const listing = await this.app.vault.adapter.list(normalized);
-            for (const existing of listing.files) {
-                if (existing.endsWith('.json') && !writtenPaths.has(existing)) {
-                    await this.app.vault.adapter.remove(existing);
+        await this.commentStore.run(async () => {
+            const normalized = await this.ensureCommentsDataFolder();
+            const paths = new Set<string>();
+            for (const comment of this.comments) paths.add(this.getCommentsJsonPath(comment.filePath));
+            // Files this device has read or written before; a file it has never seen is
+            // left alone, never deleted.
+            for (const known of this.commentStore.knownPaths()) {
+                if (known.startsWith(normalized + '/')) paths.add(known);
+            }
+            for (const jsonPath of paths) {
+                try {
+                    await this.syncCommentFile(jsonPath);
+                } catch (e) {
+                    console.error(`Error saving comment file ${jsonPath}:`, e);
                 }
             }
-        } catch (e) {
-            console.error("Error cleaning up comment files:", e);
-        }
+        });
     }
 
     async saveCommentsForSingleFile(filePath: string): Promise<void> {
-        await this.ensureCommentsDataFolder();
-        const commentsForFile = this.comments.filter(c => c.filePath === filePath);
-        const jsonPath = this.getCommentsJsonPath(filePath);
-        if (commentsForFile.length === 0) {
-            if (await this.app.vault.adapter.exists(jsonPath)) {
-                await this.app.vault.adapter.remove(jsonPath);
-            }
-        } else {
-            await this.app.vault.adapter.write(jsonPath, JSON.stringify(commentsForFile, null, 2));
+        this.cancelScheduledNoteSave(filePath);
+        await this.commentStore.run(async () => {
+            await this.ensureCommentsDataFolder();
+            await this.syncCommentFile(this.getCommentsJsonPath(filePath));
+        });
+    }
+
+    private scheduleNoteSave(filePath: string): void {
+        this.cancelScheduledNoteSave(filePath);
+        const timer = window.setTimeout(() => {
+            this.noteSaveTimers.delete(filePath);
+            this.saveCommentsForSingleFile(filePath).catch(e => console.error("Error saving comments:", e));
+        }, SideNote.NOTE_SAVE_DELAY_MS);
+        this.noteSaveTimers.set(filePath, timer);
+    }
+
+    private cancelScheduledNoteSave(filePath: string): void {
+        const timer = this.noteSaveTimers.get(filePath);
+        if (timer !== undefined) {
+            window.clearTimeout(timer);
+            this.noteSaveTimers.delete(filePath);
         }
+    }
+
+    /** A comment file was created, changed, deleted or renamed by something else. */
+    private async onCommentDataFileChanged(jsonPath: string): Promise<void> {
+        try {
+            let memoryChanged = false;
+            const result = await this.commentStore.run(() =>
+                this.commentStore.sync(
+                    jsonPath,
+                    () => this.getCommentsOwnedBy(jsonPath),
+                    (merged) => {
+                        const before = this.getCommentsOwnedBy(jsonPath);
+                        memoryChanged = !sameComments(before, merged);
+                        if (memoryChanged) {
+                            this.applyMergedComments(jsonPath, merged);
+                        }
+                    }
+                )
+            );
+            if (result !== "skipped" && memoryChanged) {
+                this.refreshViews();
+                this.refreshEditorDecorations();
+                this.scheduleRenderedTableHighlights();
+            }
+        } catch (e) {
+            console.error(`Error reloading comment file ${jsonPath}:`, e);
+        }
+    }
+
+    public async deleteOrphanedCommentsWithRecheck(candidates?: Comment[]): Promise<OrphanRecheckResult> {
+        const listed = candidates ? [...candidates] : this.commentManager.getOrphanedComments();
+        if (listed.length === 0) return { deleted: 0, kept: 0, unchecked: 0 };
+        const result = await recheckAndDeleteOrphans(
+            () => this.comments,
+            listed,
+            async (path) => {
+                const file = this.app.vault.getAbstractFileByPath(path);
+                if (!(file instanceof TFile)) return false;
+                try {
+                    const content = await this.app.vault.read(file);
+                    await this.commentManager.updateCommentCoordinatesForFile(content, path);
+                    return true;
+                } catch (e) {
+                    console.error(`Error re-checking comments for ${path}:`, e);
+                    return false;
+                }
+            },
+            (oc) => this.commentManager.deleteComment(oc)
+        );
+        await this.saveData();
+        this.refreshViews();
+        this.refreshEditorDecorations();
+        return result;
     }
 
     private showOrphanDeletionNotice(orphans: Comment[]) {
@@ -2577,13 +2763,9 @@ export default class SideNote extends Plugin {
         fragment.appendChild(btnContainer);
         const notice = new Notice(fragment, 0);
         deleteBtn.onclick = async () => {
-            for (const oc of orphans) {
-                this.commentManager.deleteComment(oc.timestamp);
-            }
-            await this.saveData();
-            this.refreshViews();
             notice.hide();
-            new Notice(`已删除 ${orphans.length} 条孤立批注。`);
+            const result = await this.deleteOrphanedCommentsWithRecheck(orphans);
+            new Notice(describeOrphanDeletion(result));
         };
         keepBtn.onclick = () => {
             notice.hide();
@@ -2636,7 +2818,7 @@ export default class SideNote extends Plugin {
             if (existingComment) {
                 this.hideSelectionToolbars();
                 if (skipModal) {
-                    await this.editComment(existingComment.timestamp, existingComment.comment, resolvedColor, markType, '批注样式已更新');
+                    await this.editComment(existingComment, existingComment.comment, resolvedColor, markType, '批注样式已更新');
                 } else {
                     new CommentModal(this.app, this, { mode: 'edit', comment: existingComment }).open();
                 }
@@ -2698,7 +2880,21 @@ export default class SideNote extends Plugin {
         this.registerEditorExtension([this.createSelectionToolbarPlugin(), ...this.createHighlightPlugin()]);
         this.registerMarkdownPostProcessor((el, ctx) => this.registerReadingViewSection(el, ctx), 100);
         this.registerReadingViewInteractions();
-        this.app.workspace.onLayoutReady(() => this.rerenderReadingViews());
+        this.app.workspace.onLayoutReady(() => {
+            this.rerenderReadingViews();
+            // Registered after startup so the initial vault index does not fire it
+            // for every existing file.
+            this.registerEvent(this.app.vault.on('create', async (file) => {
+                if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                    await this.onCommentDataFileChanged(file.path);
+                }
+            }));
+            this.registerEvent(this.app.vault.on('delete', async (file) => {
+                if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                    await this.onCommentDataFileChanged(file.path);
+                }
+            }));
+        });
         this.registerSelectionToolbarDismissal();
         this.scheduleRenderedTableHighlights();
         
@@ -2714,7 +2910,8 @@ export default class SideNote extends Plugin {
         this.registerObsidianProtocolHandler("sidenote", async (params) => {
             const timestamp = parseInt(params.timestamp);
             if (timestamp) {
-                const comment = this.comments.find(c => c.timestamp === timestamp);
+                const preferredFile = params.file || this.app.workspace.getActiveFile()?.path || null;
+                const comment = findComment(this.comments, timestamp, preferredFile);
                 if (comment) {
                     let sideNoteView = null;
                     const leaves = this.app.workspace.getLeavesOfType("sidenote-view");
@@ -2797,20 +2994,34 @@ export default class SideNote extends Plugin {
             }
         }));
         this.registerEvent(this.app.vault.on('rename', async (file, oldPath) => {
+            if (file instanceof TFile && (this.isCommentDataFile(file.path) || this.isCommentDataFile(oldPath))) {
+                if (this.isCommentDataFile(oldPath)) await this.onCommentDataFileChanged(oldPath);
+                if (this.isCommentDataFile(file.path)) await this.onCommentDataFileChanged(file.path);
+                return;
+            }
             if (file instanceof TFile && file.extension === 'md') {
+                const updatePending = this.cancelScheduledNoteCoordinateUpdate(oldPath);
+                this.cancelScheduledNoteSave(oldPath);
                 this.commentManager.renameFile(oldPath, file.path);
+                // An edit just before the rename still has to move the highlights.
+                if (updatePending) this.scheduleNoteCoordinateUpdate(file.path);
                 await this.saveData();
                 this.refreshViews();
             }
         }));
         this.registerEvent(this.app.vault.on('modify', async (file) => {
-            if (this.isSaving) return;
-            // Ignore our own comment data files
-            const dataFolder = normalizePath(this.settings.commentsDataFolder?.trim() || DEFAULT_SETTINGS.commentsDataFolder);
+            // Comment files changed by a sync tool are merged into memory; our own
+            // writes match what the store last wrote and change nothing.
+            if (file instanceof TFile && this.isCommentDataFile(file.path)) {
+                await this.onCommentDataFileChanged(file.path);
+                return;
+            }
+            const dataFolder = this.getCommentsDataFolder();
             if (file.path.startsWith(dataFolder + '/')) return;
 
             const pluginDataPath = normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}/data.json`);
             if (file.path === pluginDataPath || (file instanceof TFile && file.name === 'data.json' && file.parent?.name === this.manifest.id)) {
+                if (this.isSaving) return;
                 try {
                     await this.loadPluginData();
                     this.commentManager.updateComments(this.comments);
@@ -2819,54 +3030,104 @@ export default class SideNote extends Plugin {
                     this.scheduleRenderedTableHighlights();
                 } catch (error) { console.error("Error reloading plugin data:", error); }
             } else if (file instanceof TFile && file.extension === 'md') {
-                try {
-                    // Track orphans before update
-                    const beforeOrphanTimestamps = new Set(
-                        this.commentManager.getCommentsForFile(file.path)
-                            .filter(c => c.isOrphaned)
-                            .map(c => c.timestamp)
-                    );
-
-                    const fileContent = await this.app.vault.read(file);
-                    await this.commentManager.updateCommentCoordinatesForFile(fileContent, file.path);
-                    await this.saveCommentsForSingleFile(file.path);
-                    this.refreshViews();
-                    this.refreshEditorDecorations();
-                    this.scheduleRenderedTableHighlights();
-
-                    // Detect newly orphaned comments
-                    const newOrphans = this.commentManager.getCommentsForFile(file.path)
-                        .filter(c => c.isOrphaned && !beforeOrphanTimestamps.has(c.timestamp));
-                    if (newOrphans.length > 0) {
-                        this.pendingOrphans.push(...newOrphans);
-                        if (this.orphanNoticeTimer) window.clearTimeout(this.orphanNoticeTimer);
-                        this.orphanNoticeTimer = window.setTimeout(() => {
-                            const uniqueOrphans = [...new Map(this.pendingOrphans.map(o => [o.timestamp, o])).values()];
-                            this.showOrphanDeletionNotice(uniqueOrphans);
-                            this.pendingOrphans = [];
-                        }, 2000);
-                    }
-                } catch (error) { console.error("Error updating comment coordinates:", error); }
+                this.scheduleNoteCoordinateUpdate(file.path);
             }
         }));
     }
 
+    private scheduleNoteCoordinateUpdate(filePath: string, delay: number = SideNote.NOTE_MODIFY_DEBOUNCE_MS): void {
+        this.cancelScheduledNoteCoordinateUpdate(filePath);
+        const timer = window.setTimeout(() => {
+            this.noteModifyTimers.delete(filePath);
+            void this.runNoteCoordinateUpdate(filePath);
+        }, delay);
+        this.noteModifyTimers.set(filePath, timer);
+    }
+
+    /** Returns whether an update was waiting. */
+    private cancelScheduledNoteCoordinateUpdate(filePath: string): boolean {
+        const timer = this.noteModifyTimers.get(filePath);
+        if (timer === undefined) return false;
+        window.clearTimeout(timer);
+        this.noteModifyTimers.delete(filePath);
+        return true;
+    }
+
+    private async runNoteCoordinateUpdate(filePath: string): Promise<void> {
+        if (this.isSaving) {
+            this.scheduleNoteCoordinateUpdate(filePath, SideNote.NOTE_MODIFY_RETRY_MS);
+            return;
+        }
+        const file = this.app.vault.getAbstractFileByPath(filePath);
+        if (!(file instanceof TFile) || file.extension !== 'md') return;
+
+        try {
+            // Track orphans before update
+            const beforeOrphans = new Set(
+                this.commentManager.getCommentsForFile(file.path)
+                    .filter(c => c.isOrphaned)
+            );
+
+            const fileContent = await this.app.vault.read(file);
+            await this.commentManager.updateCommentCoordinatesForFile(fileContent, file.path);
+            this.scheduleNoteSave(file.path);
+            this.refreshViews();
+            this.refreshEditorDecorations();
+            this.scheduleRenderedTableHighlights();
+
+            // Detect newly orphaned comments
+            const newOrphans = this.commentManager.getCommentsForFile(file.path)
+                .filter(c => c.isOrphaned && !beforeOrphans.has(c));
+            if (newOrphans.length > 0) {
+                this.pendingOrphans.push(...newOrphans);
+                if (this.orphanNoticeTimer) window.clearTimeout(this.orphanNoticeTimer);
+                this.orphanNoticeTimer = window.setTimeout(() => {
+                    const uniqueOrphans = [...new Set(this.pendingOrphans)];
+                    this.showOrphanDeletionNotice(uniqueOrphans);
+                    this.pendingOrphans = [];
+                }, 2000);
+            }
+        } catch (error) {
+            console.error("Error updating comment coordinates:", error);
+        }
+    }
+
     onunload() {
+        this.noteModifyTimers.forEach((timer) => window.clearTimeout(timer));
+        this.noteModifyTimers.clear();
+        for (const filePath of [...this.noteSaveTimers.keys()]) {
+            this.saveCommentsForSingleFile(filePath).catch(e => console.error("Error saving comments:", e));
+        }
+        this.renderedTableHighlightTimers.forEach((timer) => window.clearTimeout(timer));
+        this.renderedTableHighlightTimers = [];
         CommentModal.closeActive();
         this.hideSelectionToolbars();
         this.hideReadingTooltip();
+        this.unloadAllMarkdownRenderComponents();
         if (this.orphanNoticeTimer) {
             window.clearTimeout(this.orphanNoticeTimer);
             this.orphanNoticeTimer = null;
         }
+        this.pendingOrphans = [];
+        this.editorViews.clear();
+        const root = document.documentElement;
+        [
+            '--sidenote-highlight-color',
+            '--sidenote-highlight-hover',
+            '--sidenote-highlight-border',
+            '--sidenote-orphaned-color',
+            '--sidenote-orphaned-hover',
+            '--sidenote-orphaned-border',
+        ].forEach((prop) => root.style.removeProperty(prop));
     }
 
-    async activateViewAndHighlightComment(timestamp: number) {
-        const comment = this.comments.find(item => item.timestamp === timestamp);
-        const target = comment ? this.app.vault.getAbstractFileByPath(comment.filePath) : null;
-        await this.activateView(target instanceof TFile ? target : undefined);
+    async activateViewAndHighlightComment(target: Comment | number) {
+        const comment = findComment(this.comments, target, this.app.workspace.getActiveFile()?.path ?? null);
+        if (!comment) return;
+        const file = this.app.vault.getAbstractFileByPath(comment.filePath);
+        await this.activateView(file instanceof TFile ? file : undefined);
         const leaves = this.app.workspace.getLeavesOfType("sidenote-view");
-        leaves.forEach(leaf => { if (leaf.view instanceof SideNoteView) leaf.view.highlightComment(timestamp); });
+        leaves.forEach(leaf => { if (leaf.view instanceof SideNoteView) leaf.view.highlightComment(comment); });
     }
 
     async activateView(targetFile?: TFile) {
@@ -2900,15 +3161,15 @@ export default class SideNote extends Plugin {
         await this.onCommentsChanged("批注已添加");
     }
 
-    async editComment(timestamp: number, newCommentText: string, newColor?: string, newMarkType?: CommentMarkType, message: string = "批注已更新") {
-        this.commentManager.editComment(timestamp, newCommentText, newColor, newMarkType);
+    async editComment(target: Comment | number, newCommentText: string, newColor?: string, newMarkType?: CommentMarkType, message: string = "批注已更新") {
+        this.commentManager.editComment(target, newCommentText, newColor, newMarkType);
         await this.onCommentsChanged(message);
     }
 
-    async deleteComment(timestamp: number) {
-        const deletedComment = this.comments.find(comment => comment.timestamp === timestamp);
+    async deleteComment(target: Comment | number) {
+        const deletedComment = findComment(this.comments, target);
         if (!deletedComment) return;
-        this.commentManager.deleteComment(timestamp);
+        this.commentManager.deleteComment(deletedComment);
         await this.saveData();
         this.refreshViews();
         this.refreshEditorDecorations();
@@ -2919,7 +3180,7 @@ export default class SideNote extends Plugin {
         row.createSpan({ text: '批注已删除' });
         const undoButton = row.createEl('button', { text: '撤销' });
         undoButton.onclick = async () => {
-            if (!this.comments.some(comment => comment.timestamp === deletedComment.timestamp)) {
+            if (!this.comments.includes(deletedComment)) {
                 await this.commentManager.addComment(deletedComment);
                 await this.saveData();
                 this.refreshViews();
@@ -2934,7 +3195,7 @@ export default class SideNote extends Plugin {
         const quoteText = (text: string, prefix: string) => {
             return text.split('\n').map(line => prefix + line).join('\n');
         };
-        const link = `[点击跳转至原文位置](obsidian://sidenote?timestamp=${comment.timestamp})`;
+        const link = `[点击跳转至原文位置](obsidian://sidenote?timestamp=${comment.timestamp}&file=${encodeURIComponent(comment.filePath)})`;
         const callout = `> [!quote] 批注回链 - ${link}\n` +
                         `> **原文**：\n` +
                         `${quoteText(comment.selectedText || "", "> > ")}\n` +
@@ -2983,10 +3244,12 @@ export default class SideNote extends Plugin {
         // Migration: if data.json still has comments, migrate them
         if (rawData.comments && rawData.comments.length > 0) {
             const oldComments = rawData.comments;
-            const existingTimestamps = new Set(this.comments.map(c => c.timestamp));
+            // Comments can share a timestamp, so match on note and quoted text too.
+            const keyOf = (c: Comment) => `${c.timestamp}|${c.filePath}|${c.selectedText}`;
+            const existingKeys = new Set(this.comments.map(keyOf));
             let migratedCount = 0;
             for (const oc of oldComments) {
-                if (!existingTimestamps.has(oc.timestamp)) {
+                if (!existingKeys.has(keyOf(oc))) {
                     this.comments.push(oc);
                     migratedCount++;
                 }
@@ -3086,6 +3349,7 @@ export default class SideNote extends Plugin {
             toolbar: HTMLElement | null = null;
             view: EditorView;
             hideToolbarEvent: () => void;
+            private selectionCheckTimer: number | null = null;
             
             constructor(view: EditorView) {
                 this.view = view;
@@ -3095,7 +3359,13 @@ export default class SideNote extends Plugin {
 
             update(update: ViewUpdate) {
                 if (update.selectionSet || update.viewportChanged) {
-                    window.setTimeout(() => this.checkSelection(), 10);
+                    if (this.selectionCheckTimer !== null) {
+                        window.clearTimeout(this.selectionCheckTimer);
+                    }
+                    this.selectionCheckTimer = window.setTimeout(() => {
+                        this.selectionCheckTimer = null;
+                        this.checkSelection();
+                    }, 50);
                 }
             }
 
@@ -3106,7 +3376,7 @@ export default class SideNote extends Plugin {
                 }
                 
                 // Avoid showing toolbar if a modal is open to prevent overlapping
-                if (document.querySelector('.sidenote-edit-modal')) {
+                if (document.querySelector('.sidenote-modal-floating, .sidenote-edit-modal')) {
                     this.hideToolbar();
                     return;
                 }
@@ -3243,6 +3513,10 @@ export default class SideNote extends Plugin {
             }
 
             destroy() {
+                if (this.selectionCheckTimer !== null) {
+                    window.clearTimeout(this.selectionCheckTimer);
+                    this.selectionCheckTimer = null;
+                }
                 document.removeEventListener('sidenote-hide-selection-toolbar', this.hideToolbarEvent);
                 this.hideToolbar();
             }
@@ -3413,8 +3687,13 @@ export default class SideNote extends Plugin {
                     const d = new Date(hoveredComment.timestamp);
                     dateSpan.textContent = `${d.getMonth() + 1}/${d.getDate()} ${d.getHours().toString().padStart(2,"0")}:${d.getMinutes().toString().padStart(2,"0")}`;
 
+                    let destroyed = false;
                     void (async () => {
                         await plugin.renderCommentContent(hoveredComment.comment || "", content, hoveredComment.filePath);
+                        if (destroyed) {
+                            plugin.unloadMarkdownRenderComponentsUnder(dom);
+                            return;
+                        }
                         dom.classList.remove("is-loading");
                     })();
                     let tooltipHost: HTMLElement | null = null;
@@ -3425,6 +3704,8 @@ export default class SideNote extends Plugin {
                             tooltipHost?.classList.add('sidenote-tooltip-host');
                         },
                         destroy() {
+                            destroyed = true;
+                            plugin.unloadMarkdownRenderComponentsUnder(dom);
                             tooltipHost?.classList.remove('sidenote-tooltip-host');
                             tooltipHost = null;
                         }
@@ -3451,11 +3732,8 @@ export default class SideNote extends Plugin {
                 const target = event.target as HTMLElement;
                 const highlight = target.closest('.sidenote-highlight');
                 if (highlight) {
-                    const timestampStr = highlight.getAttribute('data-comment-timestamp');
-                    if (timestampStr) {
-                        const timestamp = parseInt(timestampStr, 10);
-                        void plugin.activateViewAndHighlightComment(timestamp);
-                    }
+                    const comment = plugin.getCommentForElement(highlight);
+                    if (comment) void plugin.activateViewAndHighlightComment(comment);
                 }
             };
             update(update: ViewUpdate) {
@@ -3499,7 +3777,7 @@ export default class SideNote extends Plugin {
 
                         if (from >= 0 && to <= doc.length && from < to && doc.sliceString(from, to) === comment.selectedText) {
                             const presentation = plugin.getCommentHighlightPresentation(comment);
-                            const attributes: Record<string, string> = { 'data-comment-timestamp': comment.timestamp.toString() };
+                            const attributes: Record<string, string> = { 'data-comment-timestamp': comment.timestamp.toString(), 'data-comment-ref': commentRef(comment) };
                             if (presentation.style) attributes.style = presentation.style;
                             decorationsArray.push({
                                 from,
@@ -3535,7 +3813,7 @@ export default class SideNote extends Plugin {
                         
                         if (!comment.isOrphaned && doc.sliceString(from, to) !== comment.selectedText) return;
                         if (from >= 0 && to <= doc.length && from < to) {
-                            const attributes: Record<string, string> = { 'data-comment-timestamp': comment.timestamp.toString() };
+                            const attributes: Record<string, string> = { 'data-comment-timestamp': comment.timestamp.toString(), 'data-comment-ref': commentRef(comment) };
                             if (comment.color) {
                                 const rgb = plugin.hexToRgb(comment.color);
                                 const opacity = plugin.settings.highlightOpacity;
